@@ -73,11 +73,15 @@ The app uses DynamoDB when `EXPENSES_TABLE_NAME` is set and in-memory storage ot
 ### Terraform state
 Remote state in S3 with native locking (`use_lockfile`), versioning, encryption, public access blocked and a bucket policy that denies non-TLS requests. The state bucket is created outside this project on purpose, so a `terraform destroy` can never delete its own state.
 
+### DynamoDB backups
+Point-in-time recovery is enabled: the table can be restored to any second in the last 35 days. Storage cost is negligible at this data size.
+
 ## Security
 
 - **No long-term AWS keys.** Local access uses temporary credentials (`aws login`, MFA). Terraform runs as a dedicated deployer role that can only be assumed with MFA.
 - **Least privilege.** The deployer role is scoped to the services this project uses, locked to one region, and cannot create IAM roles without a permissions boundary — closing the "create yourself an admin role" escalation path.
 - **Secret scanning.** A gitleaks pre-commit hook blocks commits that contain credentials (verified with a fake token).
+- The IAM bootstrap (deployer role, trust policy, permissions boundary) currently lives outside this repo and will be codified in `bootstrap/`.
 
 ## Running locally
 
@@ -93,6 +97,14 @@ With Docker:
 ```bash
 docker build -t expense-api:local .
 docker run --rm -p 8000:8000 expense-api:local
+```
+
+Against the real DynamoDB table (after `terraform apply`):
+
+```bash
+export AWS_REGION=us-east-1
+export EXPENSES_TABLE_NAME=expense-api-expenses
+fastapi dev app/main.py
 ```
 
 ## Deploying and destroying
