@@ -1,5 +1,9 @@
 FROM python:3.13-slim
 
+# Apply Debian security fixes not yet included in the base image
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && rm -rf /var/lib/apt/lists/*
 # No .pyc files; logs go straight to stdout (CloudWatch reads stdout)
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
