@@ -4,7 +4,7 @@ A small expense-tracking API used as a vehicle to demonstrate production-style A
 
 The app is intentionally simple. The infrastructure is the point.
 
-> **Status:** Phase 1 in progress — API, container, DynamoDB table and ECR repository are done; networking and ECS Fargate deployment are next.
+> **Status:** Phase 1 in progress — the API runs on ECS Fargate against DynamoDB, all in Terraform. Architecture diagram and full deployment guide are next.
 
 ## Roadmap
 
@@ -36,6 +36,9 @@ Interactive docs are served at `/docs`.
 - **Container:** Docker, `python:3.13-slim`, runs as a non-root user
 - **Data:** Amazon DynamoDB (on-demand)
 - **Images:** Amazon ECR
+- **Compute:** Amazon ECS on Fargate (0.25 vCPU, 0.5 GB), one task
+- **Network:** VPC with public and private subnets in two Availability Zones, DynamoDB gateway endpoint
+- **Logs:** Amazon CloudWatch Logs, 7-day retention
 - **IaC:** Terraform with remote state in S3 and native state locking
 
 ## Design decisions
@@ -69,6 +72,29 @@ The app uses DynamoDB when `EXPENSES_TABLE_NAME` is set and in-memory storage ot
 - **Scan on push:** every image is checked for known vulnerabilities.
 - **Lifecycle policy:** only the 10 most recent images are kept.
 - `force_delete = true` is a lab concession so `terraform destroy` works with images present; it would be `false` in production.
+
+### Two IAM roles per task
+- **Execution role:** used by Fargate to start the container. It can pull images from this ECR repository and write to this log group.
+- **Task role:** used by the application code. It allows only `dynamodb:PutItem` and `dynamodb:Query`, on this table.
+
+If the application is compromised, the attacker gets the task role only: no `Scan`, no deletes, no other tables. Both roles carry a permissions boundary.
+
+### Public subnet in phase 1
+The task runs in a public subnet with a public IP, and its security group accepts port 8000 from a single `/32` address. Running it in a private subnet would need a NAT gateway or interface endpoints to pull images and send logs, which adds a fixed hourly cost for a single test task.
+
+**Trade-offs:** traffic is plain HTTP, so only test data is used, and the IP changes every time the task is replaced. Phase 2 moves the task to the private subnets, which are empty for now, behind a load balancer.
+
+### Task replacement, tested
+I stopped the running task by hand. ECS started a new one without intervention, and the expense created earlier was still there because state lives in DynamoDB, not in the container. The new task had a different public IP and the API was unavailable during the replacement. A load balancer and more than one task address both problems in phase 2.
+
+The API running on Fargate: an expense created and read back from DynamoDB, with the requests in CloudWatch Logs (client IP addresses redacted).
+
+![API requests and CloudWatch logs from the Fargate task](docs/images/fargate-api-logs.png)
+
+### Image vulnerabilities: fix or accept
+The first ECR scan reported 2 critical and 17 high findings. The official base image did not include the latest Debian OpenSSL fix yet, so the Dockerfile runs `apt-get upgrade`. That left 2 critical and 5 high findings in `perl` and `util-linux`, with no fix available in Debian 13 as of 2026-12-16.
+
+Those are accepted for now: the API does not call these tools and the process runs as a non-root user. The image is rebuilt and scanned again before each release.
 
 ### Terraform state
 Remote state in S3 with native locking (`use_lockfile`), versioning, encryption, public access blocked and a bucket policy that denies non-TLS requests. The state bucket is created outside this project on purpose, so a `terraform destroy` can never delete its own state.
@@ -126,4 +152,6 @@ terraform destroy
 ## What I learned
 
 - **Containers expose hidden dependencies.** The first image failed because `uvicorn` was missing from `requirements.txt` — `pip freeze` had been run outside the virtual environment. It worked on my machine only because it was installed locally.
+- **Terraform files describe everything that should exist.** I once pasted `ecs.tf` over `ecr.tf`. `terraform validate` failed because other files still referenced the repository. Without those references, the plan would have proposed deleting it, which is why I read the `Plan:` line before every apply.
+- **A tag does not prove what is inside an image.** The same commit can produce different images on different days. Only the digest identifies the exact one.
 - *More to come as the project evolves.*
