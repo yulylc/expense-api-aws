@@ -4,7 +4,7 @@ A small expense-tracking API used as a vehicle to demonstrate production-style A
 
 The app is intentionally simple. The infrastructure is the point.
 
-> **Status:** Phase 1 in progress — the API runs on ECS Fargate against DynamoDB, all in Terraform. Architecture diagram and full deployment guide are next.
+> **Status:** Phase 1 in progress — the API runs on ECS Fargate against DynamoDB, all in Terraform. Final review before release.
 
 ## Roadmap
 
@@ -20,7 +20,7 @@ The app is intentionally simple. The infrastructure is the point.
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/health` | Liveness check for the load balancer / ECS |
+| `GET` | `/health` | Liveness check used by the ECS container health check |
 | `POST` | `/expenses` | Create an expense |
 | `GET` | `/expenses?month=YYYY-MM` | List expenses for a month, ordered by date |
 | `GET` | `/expenses/summary?month=YYYY-MM` | Monthly total, overall and per category |
@@ -29,7 +29,9 @@ Interactive docs are served at `/docs`.
 
 ## Architecture
 
-*TBD — architecture diagram (generated as code with the Python `diagrams` library) will be added once the Fargate deployment is complete.*
+![Phase 1 architecture: a client reaches one Fargate task through the internet gateway; the task uses DynamoDB through a gateway endpoint, ECR and CloudWatch Logs](docs/images/architecture-phase-1.png)
+
+Generated from [`docs/architecture.py`](docs/architecture.py). Dashed lines are calls Fargate makes to start and log the container; they leave through the internet gateway over HTTPS, since phase 1 has no NAT gateway or interface endpoints. The VPC also has two private subnets, which stay empty until phase 2.
 
 **Current components**
 - **App:** Python 3.13, FastAPI, Pydantic, boto3
@@ -57,7 +59,7 @@ Every read is a `Query` against a single partition. `GET /expenses` requires a `
 A DynamoDB `Query` returns at most 1 MB per call. The repository follows `LastEvaluatedKey` until all pages are read — otherwise large months would return incomplete results without any error.
 
 ### Money as `Decimal`, not `float`
-Floating point cannot represent values like `0.1` exactly. `Decimal` avoids rounding errors and is also what boto3 requires for DynamoDB numbers.
+Floating point cannot represent values like `0.1` exactly. `Decimal` avoids rounding errors and is also what boto3 requires for DynamoDB numbers. DynamoDB does not keep trailing zeros, so `12.50` is returned as `12.5`; formatting is left to the client.
 
 ### Storage selected by configuration
 The app uses DynamoDB when `EXPENSES_TABLE_NAME` is set and in-memory storage otherwise. The same code runs locally without AWS and in Fargate against the real table.
@@ -83,6 +85,9 @@ If the application is compromised, the attacker gets the task role only: no `Sca
 The task runs in a public subnet with a public IP, and its security group accepts port 8000 from a single `/32` address. Running it in a private subnet would need a NAT gateway or interface endpoints to pull images and send logs, which adds a fixed hourly cost for a single test task.
 
 **Trade-offs:** traffic is plain HTTP, so only test data is used, and the IP changes every time the task is replaced. Phase 2 moves the task to the private subnets, which are empty for now, behind a load balancer.
+
+### No authentication in phase 1
+The API has no login. Access is limited at the network level, to one IP address, and only test data is stored. That is enough for a short-lived test deployment and not for a public one: authentication and HTTPS have to be in place before the API is opened to anyone else.
 
 ### Task replacement, tested
 I stopped the running task by hand. ECS started a new one without intervention, and the expense created earlier was still there because state lives in DynamoDB, not in the container. The new task had a different public IP and the API was unavailable during the replacement. A load balancer and more than one task address both problems in phase 2.
@@ -135,23 +140,91 @@ fastapi dev app/main.py
 
 ## Deploying and destroying
 
-*TBD — full instructions once the Fargate deployment is complete.*
+### Prerequisites
+
+- Terraform 1.11 or later, Docker, and AWS CLI v2 with temporary credentials for your account
+- An S3 bucket for the Terraform state, with versioning enabled
+- An IAM policy at `/portfolio/portfolio-workload-boundary`, used as the permissions boundary of both roles. It must allow DynamoDB, CloudWatch Logs and ECR pulls. It is not created by this repository yet.
+
+### Deploy
+
+The order matters. The ECS service needs an image that already exists, and the image needs a repository to live in, so the repository is created first.
+
+Commands are for bash, run from the repository root.
 
 ```bash
-cd infra
-terraform init
-terraform plan -out=tfplan
-terraform apply tfplan
-terraform destroy
+# 1. Configure: set your IP and the current commit SHA in terraform.tfvars
+cp infra/example.tfvars infra/terraform.tfvars
+terraform -chdir=infra init -backend-config="bucket=<your-state-bucket>"
+
+# 2. Create only the image repository
+terraform -chdir=infra apply -target=aws_ecr_repository.api
+
+# 3. Build and push the image, tagged with the commit SHA
+REPO=$(terraform -chdir=infra output -raw ecr_repository_url)
+TAG=$(git rev-parse --short HEAD)
+aws ecr get-login-password --region us-east-1 \
+  | docker login --username AWS --password-stdin "${REPO%%/*}"
+docker build --platform linux/amd64 --pull --no-cache -t "$REPO:$TAG" .
+docker push "$REPO:$TAG"
+
+# 4. Create everything else (read the "Plan:" line before applying)
+terraform -chdir=infra plan -out=tfplan
+terraform -chdir=infra apply tfplan
 ```
+
+`-target` is used only for this first step. Every later change goes through a full plan.
+
+### Test
+
+The task gets a new public IP each time it starts, so look it up:
+
+```bash
+export AWS_REGION=us-east-1
+aws ecs wait services-stable --cluster expense-api --services expense-api
+TASK=$(aws ecs list-tasks --cluster expense-api --query 'taskArns[0]' --output text)
+ENI=$(aws ecs describe-tasks --cluster expense-api --tasks "$TASK" \
+  --query "tasks[0].attachments[0].details[?name=='networkInterfaceId'].value" --output text)
+IP=$(aws ec2 describe-network-interfaces --network-interface-ids "$ENI" \
+  --query 'NetworkInterfaces[0].Association.PublicIp' --output text)
+
+curl "http://$IP:8000/health"     # {"status":"ok"}
+```
+
+### Destroy
+
+```bash
+terraform -chdir=infra destroy
+terraform -chdir=infra state list   # prints nothing when everything is gone
+```
+
+This deletes the table with its data, the logs and the images, so the next deployment starts again at step 2. The state bucket is not managed here and stays.
 
 ## Cost
 
-*TBD — estimated monthly cost per phase, verified against current AWS pricing.*
+Estimate for `us-east-1`, checked against AWS pricing pages on 2027-01-01, before taxes and free tier.
+
+| Resource | Per hour | If left running (730 h) |
+|---|---|---|
+| Fargate task, 0.25 vCPU and 0.5 GB | $0.012 | $9.01 |
+| Public IPv4 address | $0.005 | $3.65 |
+| DynamoDB gateway endpoint | $0 | $0 |
+| **Total of fixed costs** | **$0.017** | **$12.66** |
+
+DynamoDB, ECR and CloudWatch Logs are billed by use and are not in the table; test traffic costs cents. A three-hour session costs about $0.05 in fixed costs, and nothing keeps running after `terraform destroy`.
+
+For comparison, one NAT gateway at $0.045 per hour would add about $33 a month before data charges, more than twice the cost of everything above.
+
+Sources: [Fargate pricing](https://aws.amazon.com/fargate/pricing/), [VPC pricing](https://aws.amazon.com/vpc/pricing/).
 
 ## What I learned
 
 - **Containers expose hidden dependencies.** The first image failed because `uvicorn` was missing from `requirements.txt` — `pip freeze` had been run outside the virtual environment. It worked on my machine only because it was installed locally.
 - **Terraform files describe everything that should exist.** I once pasted `ecs.tf` over `ecr.tf`. `terraform validate` failed because other files still referenced the repository. Without those references, the plan would have proposed deleting it, which is why I read the `Plan:` line before every apply.
 - **A tag does not prove what is inside an image.** The same commit can produce different images on different days. Only the digest identifies the exact one.
-- *More to come as the project evolves.*
+- **Destroying and redeploying is a real test.** `terraform destroy` also removed the image, which showed that a single `apply` cannot rebuild this project from zero. The deployment order above comes from that.
+
+## What I would do differently
+
+- **Separate runtime and development dependencies.** `requirements.txt` is a full `pip freeze`, so the image carries development tools it never uses. A smaller list means a smaller image and fewer findings to triage.
+- **Start with the IAM bootstrap in Terraform.** The permissions boundary was created by hand, so this repository cannot yet be deployed in another account without a manual step.
