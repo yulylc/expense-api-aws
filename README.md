@@ -112,7 +112,8 @@ Point-in-time recovery is enabled: the table can be restored to any second in th
 - **No long-term AWS keys.** Local access uses temporary credentials (`aws login`, MFA). Terraform runs as a dedicated deployer role that can only be assumed with MFA.
 - **Least privilege.** The deployer role is scoped to the services this project uses, locked to one region, and cannot create IAM roles without a permissions boundary — closing the "create yourself an admin role" escalation path.
 - **Secret scanning.** A gitleaks pre-commit hook blocks commits that contain credentials (verified with a fake token).
-- The IAM bootstrap (deployer role, trust policy, permissions boundary) currently lives outside this repo and will be codified in `bootstrap/`.
+- **Permissions boundary.** [`bootstrap/workload-boundary.json`](bootstrap/workload-boundary.json) is the maximum any role in this project can have. It grants nothing by itself: a role gets only what both its own policy and the boundary allow. That is why `dynamodb:*` is acceptable there, while the task role is still limited to two actions on one table. The boundary also denies all IAM, Organizations and account changes.
+- The deployer role and its trust policy are still managed outside this repository.
 
 ## Running locally
 
@@ -144,7 +145,14 @@ fastapi dev app/main.py
 
 - Terraform 1.11 or later, Docker, and AWS CLI v2 with temporary credentials for your account
 - An S3 bucket for the Terraform state, with versioning enabled
-- An IAM policy at `/portfolio/portfolio-workload-boundary`, used as the permissions boundary of both roles. It must allow DynamoDB, CloudWatch Logs and ECR pulls. It is not created by this repository yet.
+- The permissions boundary that both roles use. Create it once, with an identity that can manage IAM policies:
+
+```bash
+aws iam create-policy \
+  --path /portfolio/ \
+  --policy-name portfolio-workload-boundary \
+  --policy-document file://bootstrap/workload-boundary.json
+```
 
 ### Deploy
 
@@ -227,4 +235,4 @@ Sources: [Fargate pricing](https://aws.amazon.com/fargate/pricing/), [VPC pricin
 ## What I would do differently
 
 - **Separate runtime and development dependencies.** `requirements.txt` is a full `pip freeze`, so the image carries development tools it never uses. A smaller list means a smaller image and fewer findings to triage.
-- **Start with the IAM bootstrap in Terraform.** The permissions boundary was created by hand, so this repository cannot yet be deployed in another account without a manual step.
+- **Start with the IAM bootstrap in Terraform.** The permissions boundary was created by hand, so deploying to another account still takes a manual step before `terraform apply`.
