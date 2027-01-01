@@ -4,13 +4,13 @@ A small expense-tracking API used as a vehicle to demonstrate production-style A
 
 The app is intentionally simple. The infrastructure is the point.
 
-> **Status:** Phase 1 in progress — the API runs on ECS Fargate against DynamoDB, all in Terraform. Final review before release.
+> **Status:** Phase 1 complete. The API was deployed to ECS Fargate with Terraform, tested against DynamoDB and destroyed afterwards, so nothing is running now. Phase 2 is next.
 
 ## Roadmap
 
 | Phase | Scope | Status |
 |---|---|---|
-| 1 | Containerized API on ECS Fargate, DynamoDB, ECR — all in Terraform | 🚧 In progress |
+| 1 | Containerized API on ECS Fargate, DynamoDB, ECR — all in Terraform | ✅ Done |
 | 2 | Application Load Balancer + auto scaling, failure testing | Planned |
 | 3 | CI/CD with GitHub Actions using OIDC (no stored AWS keys) | Planned |
 | 4 | Observability: logs, metrics, alarms, tracing | Planned |
@@ -97,9 +97,18 @@ The API running on Fargate: an expense created and read back from DynamoDB, with
 ![API requests and CloudWatch logs from the Fargate task](docs/images/fargate-api-logs.png)
 
 ### Image vulnerabilities: fix or accept
-The first ECR scan reported 2 critical and 17 high findings. The official base image did not include the latest Debian OpenSSL fix yet, so the Dockerfile runs `apt-get upgrade`. That left 2 critical and 5 high findings in `perl` and `util-linux`, with no fix available in Debian 13 as of 2026-12-16.
+The first ECR scan reported 2 critical and 17 high findings. The official base image did not include the latest Debian OpenSSL fix yet, so the Dockerfile runs `apt-get upgrade`. That left 2 critical and 5 high findings.
 
-Those are accepted for now: the API does not call these tools and the process runs as a non-root user. The image is rebuilt and scanned again before each release.
+I rebuilt and scanned the image again on 2027-01-01, before this release: 2 critical and 7 high. The two new ones are in `glibc`. None of the nine had a fixed package in Debian 13 when I checked them, so each one was accepted for a reason:
+
+| Package | Findings | Why it is accepted |
+|---|---|---|
+| `perl` | 2 critical, 1 high | The API never runs Perl |
+| `util-linux` | 4 high | Command-line tools the API never calls; the process is not root |
+| `glibc` | CVE-2026-146838 | Needs text in the CP1255 encoding, used only by the `yi_US` locale, which the container does not set |
+| `glibc` | CVE-2026-146837 | Needs control of the `LANG` variable, which an HTTP request cannot change |
+
+**Known gap:** ECR basic scanning covers operating system packages only. Python dependencies will be audited in the CI/CD phase.
 
 ### Terraform state
 Remote state in S3 with native locking (`use_lockfile`), versioning, encryption, public access blocked and a bucket policy that denies non-TLS requests. The state bucket is created outside this project on purpose, so a `terraform destroy` can never delete its own state.
@@ -229,7 +238,7 @@ Sources: [Fargate pricing](https://aws.amazon.com/fargate/pricing/), [VPC pricin
 
 - **Containers expose hidden dependencies.** The first image failed because `uvicorn` was missing from `requirements.txt` — `pip freeze` had been run outside the virtual environment. It worked on my machine only because it was installed locally.
 - **Terraform files describe everything that should exist.** I once pasted `ecs.tf` over `ecr.tf`. `terraform validate` failed because other files still referenced the repository. Without those references, the plan would have proposed deleting it, which is why I read the `Plan:` line before every apply.
-- **A tag does not prove what is inside an image.** The same commit can produce different images on different days. Only the digest identifies the exact one.
+- **A tag does not prove what is inside an image.** The same commit can produce different images on different days. Only the digest identifies the exact one. I saw it again when I rebuilt an already published commit: ECR rejected the push because tags are immutable.
 - **Destroying and redeploying is a real test.** `terraform destroy` also removed the image, which showed that a single `apply` cannot rebuild this project from zero. The deployment order above comes from that.
 
 ## What I would do differently
